@@ -65,6 +65,25 @@ uint8 regs[32]                __attribute__((section(".dtcm")));  // Copies of t
 uint8 last_sid_byte           __attribute__((section(".dtcm")));  // Last value written to SID
 uint32_t sid_random_seed      __attribute__((section(".dtcm")));  // Random seed - global so it's deterministic
 
+// Timestamped register-write queue (declared in SID.h). The big array lives in main RAM; only the
+// indices and the line counter are hot enough to deserve DTCM.
+SIDEvent sid_q[SID_Q_SIZE];
+volatile uint32_t sid_q_head       __attribute__((section(".dtcm"))) = 0;
+volatile uint32_t sid_q_tail       __attribute__((section(".dtcm"))) = 0;
+volatile uint32_t sid_q_flush_to   __attribute__((section(".dtcm"))) = 0;
+volatile uint8_t  sid_q_flush_req  __attribute__((section(".dtcm"))) = 0;
+uint32_t sid_emu_line              __attribute__((section(".dtcm"))) = 0;
+
+// Audio-side clock: position in emulated scanlines (integer + 16-bit fraction) that the mixer has rendered up to
+static uint32_t rl_int             __attribute__((section(".dtcm"))) = 0;
+static uint32_t rl_frac            __attribute__((section(".dtcm"))) = 0;
+
+static inline void sid_queue_flush(void)
+{
+    sid_q_flush_to  = sid_q_head;       // Consumer will drop everything queued before now...
+    sid_q_flush_req = 1;                // ...at the start of its next block
+}
+
 
 /*
  *  Resonance frequency polynomials
@@ -122,6 +141,7 @@ void MOS6581::Reset(void)
     last_sid_byte = 0;
     fake_v3_count = 0x555555;
     sid_random_seed = 1;
+    sid_queue_flush();
 
     // Reset the renderer
     if (the_renderer != NULL)
@@ -262,6 +282,7 @@ void MOS6581::SetState(MOS6581State *ss)
     fake_v3_eg_level = ss->v3_eg_level;
     fake_v3_eg_state = ss->v3_eg_state;
     sid_random_seed = ss->sid_seed;
+    sid_queue_flush();
 
     // Stuff the new register values into the renderer
     if (the_renderer != NULL)
@@ -276,16 +297,44 @@ void MOS6581::SetState(MOS6581State *ss)
 
 const uint32 SID_FREQ           = 985248;                                 // SID frequency in Hz
 
-const uint32 SAMPLE_FREQ        = (19500);                                // NDS Sample Rate - normal sample rate for older DS hardware
+const uint32 SAMPLE_FREQ        = (24000);                                // NDS Sample Rate - normal sample rate for older DS hardware
 const uint32 SID_CYCLES_FIX     = ((SID_FREQ << 11)/SAMPLE_FREQ)<<5;      // # of SID clocks per sample frame * 65536
 
 const uint32 SAMPLE_FREQ_DSI    = (48000);                                // NDS Sample Rate - improved sample rate for DSi and above
 const uint32 SID_CYCLES_FIX_DSI = ((SID_FREQ << 11)/SAMPLE_FREQ_DSI)<<5;  // # of SID clocks per sample frame * 65536
 
-const int SAMPLE_BUF_SIZE       = (0x138*4);                              // Size of buffer for sampled voice - double buffered (2x scanlines worth)
+// The mixer renders the SID this many emulated scanlines *behind* the emulation so that every register
+// write for the block being rendered has already been queued. The lag is (one block) + SID_LAG_LINES.
+// 312 = one PAL frame, which covers an emulation loop that produces a frame's lines in a burst.
+// Lower it to cut tone latency (risking late writes), raise it if you hear timing wobble.
+#define SID_LAG_LINES   312
+#define SID_LAG_SLACK   312     // How far the lag may drift above target before the render clock is pulled back in
 
-uint8 sample_vol_filt[SAMPLE_BUF_SIZE] __attribute__((section(".dtcm"))); // Buffer for sampled volumes and filter bits shifted up
-int sample_in_ptr                      __attribute__((section(".dtcm"))); // Index in sample_vol_filt[] for writing
+// -----------------------------------------------------------------------------------------
+// Quality / speed switches. Set any of these to 0 to get the original behaviour back for A/B
+// testing (they can also be overridden on the compiler command line with -DNAME=0).
+// -----------------------------------------------------------------------------------------
+#ifndef SID_LFSR_NOISE
+#define SID_LFSR_NOISE       1  // Real 23-bit LFSR noise instead of a white-noise LCG; handles >1 noise clock per sample
+#endif
+#ifndef SID_VOICE3_MUTE_FIX
+#define SID_VOICE3_MUTE_FIX  1  // "Voice 3 off" only mutes the output; the oscillator keeps running (sync/ring source)
+#endif
+#ifndef SID_SYNC_FRACTIONAL
+#define SID_SYNC_FRACTIONAL  1  // Hard-sync resets land at the exact sub-sample position instead of a whole-sample boundary
+#endif
+#ifndef SID_SOFTCLIP
+#define SID_SOFTCLIP         1  // Soft knee instead of hard clipping when loud chords exceed 16 bits
+#endif
+#ifndef SID_SOFTCLIP_SHIFT
+#define SID_SOFTCLIP_SHIFT   12 // Knee width = 2^SHIFT below full scale (12 = narrow, leaves mid levels alone; 13-14 = wider, more compression)
+#endif
+#ifndef SID_OUT_SHIFT
+#define SID_OUT_SHIFT        13 // Output gain: the 4-bit volume mix is shifted right by this. 14 = 6 dB quieter but a 3-voice chord can no longer clip
+#endif
+#ifndef SID_POLYBLEP
+#define SID_POLYBLEP         1  // Band-limit the saw and pulse edges (big reduction in aliasing, small CPU cost)
+#endif
 
 // SID waveforms (some of them :-)
 enum {
@@ -322,6 +371,9 @@ struct DRVoice {
 
     uint32 count;   // Counter for waveform generator, 8.16 fixed
     uint32 add;     // Added to counter in every frame
+    uint32 inv_add; // 0xffffffff / add (0 if add is 0) - lets us divide by 'add' with a multiply
+    uint32 lfsr;    // 23-bit noise shift register
+    bool blep_ok;   // Band-limiting allowed: not in test mode and 0 < add < half the sample rate
 
     uint16 freq;    // SID frequency value
     uint16 pw;      // SID pulse-width value
@@ -345,6 +397,11 @@ struct DRVoice {
 };
 
 DRVoice voice[3] __attribute__((section(".dtcm"))); // Data for 3 voices
+
+static inline bool blep_allowed(const DRVoice *v)
+{
+    return !v->test && (uint32_t)(v->add - 1) < 0x7fffff;
+}
 
 // Renderer class
 class DigitalRenderer : public SIDRenderer {
@@ -630,6 +687,9 @@ void DigitalRenderer::Reset(void)
         voice[v].eg_state = EG_RELEASE;
         voice[v].count = 0x555555;
         voice[v].add = 0;
+        voice[v].inv_add = 0;
+        voice[v].lfsr = 0x7ffff8;
+        voice[v].blep_ok = false;
         voice[v].freq = voice[v].pw = 0;
         voice[v].eg_level = voice[v].s_level = 0;
         voice[v].a_add = voice[v].d_sub = voice[v].r_sub = (isDSiMode() ? EGTableDSi[0] : EGTable[0]);
@@ -643,9 +703,6 @@ void DigitalRenderer::Reset(void)
     f_ampl = FixNo(1);
     d1 = d2 = g1 = g2 = 0;
     xn1 = xn2 = yn1 = yn2 = 0;
-
-    sample_in_ptr = 0;
-    memset(sample_vol_filt, 0, SAMPLE_BUF_SIZE);
 
     // -------------------------------------------------------------------
     // Copy sawtooth tables to VRAM where they are a bit faster to access
@@ -679,6 +736,8 @@ void DigitalRenderer::WriteRegister(uint16 adr, uint8 byte)
         case 14:
             voice[v].freq = (voice[v].freq & 0xff00) | byte;
             voice[v].add = sidquot.imul((int)voice[v].freq);
+            voice[v].inv_add = voice[v].add ? (0xffffffffu / voice[v].add) : 0;
+            voice[v].blep_ok = blep_allowed(&voice[v]);
             break;
 
         case 1:
@@ -686,6 +745,8 @@ void DigitalRenderer::WriteRegister(uint16 adr, uint8 byte)
         case 15:
             voice[v].freq = (voice[v].freq & 0xff) | (byte << 8);
             voice[v].add = sidquot.imul((int)voice[v].freq);
+            voice[v].inv_add = voice[v].add ? (0xffffffffu / voice[v].add) : 0;
+            voice[v].blep_ok = blep_allowed(&voice[v]);
             break;
 
         case 2:
@@ -718,6 +779,7 @@ void DigitalRenderer::WriteRegister(uint16 adr, uint8 byte)
             voice[v].ring = byte & 4;
             if ((voice[v].test = byte & 8) != 0)
                 voice[v].count = 0;
+            voice[v].blep_ok = blep_allowed(&voice[v]);
             break;
 
         case 5:
@@ -852,29 +914,151 @@ void DigitalRenderer::calc_filter(void)
  *  Fill one audio buffer with calculated SID sound
  */
 
+// -----------------------------------------------------------------------------------------
+// Rarely-executed slow paths of the mixer. These are deliberately NOT ITCM_CODE and not inlined:
+// calc_buffer() lives in the (small) ITCM, and each of these only runs near a waveform edge, on a
+// hard-sync wrap, or on a noise clock, so the cached main-RAM copy costs next to nothing while
+// keeping the hot loop small. (Define SID_COLD as "" if you ever want them inlined again.)
+// -----------------------------------------------------------------------------------------
+#ifndef SID_COLD
+#define SID_COLD __attribute__((noinline))
+#endif
+
+#if SID_POLYBLEP
+// PolyBLEP residual for a step edge, Q16 fixed point (-65536 .. +65536).
+//   pos = phase since the edge (24-bit, modulo 2^24)
+//   add = phase advance per output sample,  inv = 0xffffffff / add
+// Returns <0 for the output sample just after the edge, >0 for the sample just before it, else 0.
+// For a step of height H the correction to apply to the naive waveform is (H/2 * residual) >> 16,
+// i.e. residual >> 1 for our 16-bit waveforms.
+static inline int32_t blep_residual(uint32_t pos, uint32_t add, uint32_t inv)
+{
+    if (pos < add)                                              // Sample just after the edge
+    {
+        uint32_t x = (uint32_t)(((uint64_t)pos * inv) >> 16);   // Edge position within the sample, 0..65535
+        return (int32_t)(2*x) - (int32_t)((x*x) >> 16) - 65536;
+    }
+    uint32_t e = (0x1000000 - pos) & 0xffffff;                  // Phase left until the edge
+    if (e <= add)                                               // Sample just before the edge
+    {
+        uint32_t y = (uint32_t)(((uint64_t)(add - e) * inv) >> 16);
+        return (int32_t)((y*y) >> 16);
+    }
+    return 0;
+}
+
+static inline uint16 blep_clamp(int32_t o)
+{
+    return (o < 0) ? 0 : (o > 0xffff) ? 0xffff : o;
+}
+
+// Saw: one falling edge at the counter wrap
+SID_COLD static uint16 blep_saw(uint16 output, uint32_t count, uint32_t add, uint32_t inv)
+{
+    return blep_clamp((int32_t)output - (blep_residual(count, add, inv) >> 1));
+}
+
+// Pulse: falling edge at the counter wrap, rising edge at the pulse width
+SID_COLD static uint16 blep_rect(uint16 output, uint32_t count, uint32_t pw, uint32_t add, uint32_t inv)
+{
+    if (pw == 0)    // Always high, no edges
+        return output;
+    int32_t r_fall = blep_residual(count, add, inv);
+    int32_t r_rise = blep_residual((count - (pw << 12)) & 0xffffff, add, inv);
+    return blep_clamp((int32_t)output + ((r_rise - r_fall) >> 1));
+}
+#endif
+
+#if SID_SYNC_FRACTIONAL
+// The master wrapped part-way through this sample. Put the slave where it would be had it really been
+// reset at that instant, rather than snapping it to a whole-sample boundary.
+SID_COLD static void sync_reset(DRVoice *v)
+{
+    DRVoice *m = v->mod_to;
+    uint32 frac = (uint32)(((uint64_t)(v->count - 0x1000000) * v->inv_add) >> 16);  // Q16 of a sample since the wrap
+    uint32 ph   = (uint32)(((uint64_t)frac * m->add) >> 16);                        // Phase the slave gains in that time
+    if (m > v)  // Slave is processed later this sample and will add its own increment first
+        m->count = (m->test || m->mute) ? 0 : (ph - m->add);   // (wraps mod 2^32 on purpose)
+    else        // Slave was already processed this sample
+        m->count = ph;
+}
+#endif
+
+#if SID_LFSR_NOISE
+// Clock the 23-bit noise shift register n times and return the new 16-bit noise sample
+SID_COLD static uint32_t noise_clock(DRVoice *v, uint32_t n)
+{
+    uint32_t s = v->lfsr;
+    do { s = ((s << 1) | (((s >> 22) ^ (s >> 17)) & 1)) & 0x7fffff; } while (--n);
+    v->lfsr = s;
+    // Output taps: bits 22,20,16,13,11,7,4,2 -> top 8 bits of the 16-bit waveform
+    return ((s & 0x400000) >> 7) | ((s & 0x100000) >> 6) | ((s & 0x010000) >> 3) | ((s & 0x002000) >> 1)
+         |  (s & 0x000800)       | ((s & 0x000080) << 3) | ((s & 0x000010) << 5) | ((s & 0x000004) << 6);
+}
+#endif
+
 ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
 {
-    // Get filter coefficients, so the emulator won't change
-    // them in the middle of our calculations
+    // Pick up writes that Reset()/SetState() asked us to discard
+    if (sid_q_flush_req)
+    {
+        sid_q_tail = sid_q_flush_to;
+        sid_q_flush_req = 0;
+    }
+
+    // Local copies of the filter coefficients and the two registers read every sample. They only change
+    // when a queued write is applied below (and that is the only place anything modifies the renderer).
     FixPoint cf_ampl = f_ampl;
     FixPoint cd1 = d1, cd2 = d2, cg1 = g1, cg2 = g2;
-
-    // Index in sample_vol_filt[] for reading, 16.16 fixed
-    uint32 sample_count = (sample_in_ptr + (SAMPLE_BUF_SIZE/2)) << 16;
+    uint8_t master_volume = volume;
+    uint8_t res_filt_bits = res_filt & 7;
 
     // Output DC offset
- 	int32_t dc_offset = 0x100000;
+    int32_t dc_offset = 0x100000;
 
     count >>= 1;    // 16 bit mono output, count is in bytes
 
+    // Emulated scanlines per output sample, 16.16 fixed (computed once per block, not per sample)
+    const uint32 line_step = ((TOTAL_RASTERS_PAL * SCREEN_FREQ_PAL) << 16) / (isDSiMode() ? SAMPLE_FREQ_DSI : SAMPLE_FREQ);
+    const int32_t span     = (int32_t)(((uint32)count * line_step) >> 16);    // Scanlines this block will cover
+
+    // Keep the render clock a sane distance behind the emulation. If it has drifted outside the window
+    // (startup, pause, emulator running fast or slow) re-anchor it. Re-anchoring forward just applies all
+    // the intervening writes at once, so no register write is ever lost.
+    uint32_t r_int  = rl_int;
+    uint32_t r_frac = rl_frac;
+    const int32_t target = span + SID_LAG_LINES;
+    int32_t lag = (int32_t)(sid_emu_line - r_int);
+    if (lag < span || lag > target + SID_LAG_SLACK)
+    {
+        r_int  = sid_emu_line - target;
+        r_frac = 0;
+    }
+
     while (count--)
     {
-		// Get current master volume and RES/FILT setting from sample buffers
- 		uint8_t master_volume = sample_vol_filt[(sample_count >> 16) % SAMPLE_BUF_SIZE] & 0xf;
- 		uint8_t res_filt = sample_vol_filt[(sample_count >> 16) % SAMPLE_BUF_SIZE] >> 4;
+        // Apply every queued register write that is due at (or before) the current render position
+        if (sid_q_tail != sid_q_head)
+        {
+            uint32_t t = sid_q_tail;
+            bool dirty = false;
+            while (t != sid_q_head && (int32_t)(sid_q[t & SID_Q_MASK].line - r_int) <= 0)
+            {
+                DigitalRenderer::WriteRegister(sid_q[t & SID_Q_MASK].reg, sid_q[t & SID_Q_MASK].val);
+                t++;
+                dirty = true;
+            }
+            sid_q_tail = t;
 
-        // calculate sampled voice
-        sample_count += ((TOTAL_RASTERS_PAL * SCREEN_FREQ_PAL) << 16) / (isDSiMode() ? SAMPLE_FREQ_DSI : SAMPLE_FREQ);
+            if (dirty)  // A write may have changed the filter, master volume or filter routing
+            {
+                cf_ampl = f_ampl;
+                cd1 = d1; cd2 = d2; cg1 = g1; cg2 = g2;
+                master_volume = volume;
+                res_filt_bits = res_filt & 7;
+            }
+        }
+
         int32_t sum_output = 0;
         int32 sum_output_filter = 0;
 
@@ -910,15 +1094,22 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
             envelope = v->eg_level >> 16;
 
             // Waveform generator
+#if !SID_VOICE3_MUTE_FIX
             if (v->mute)
                 continue;
+#endif
             uint16 output;
 
             if (!v->test)
                 v->count += v->add;
 
+#if SID_SYNC_FRACTIONAL
+            if (v->sync && (v->count > 0x1000000))
+                sync_reset(v);
+#else
             if (v->sync && (v->count > 0x1000000))
                 v->mod_to->count = 0;
+#endif
 
             v->count &= 0xffffff;
 
@@ -938,12 +1129,23 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
                     break;
                 case WAVE_SAW:
                     output = v->count >> 8;
+#if SID_POLYBLEP
+                    // Only touch the slow path within one sample of the counter wrap
+                    if (v->blep_ok && ((v->count + v->add) & 0xffffff) < (v->add << 1))
+                        output = blep_saw(output, v->count, v->add, v->inv_add);
+#endif
                     break;
                 case WAVE_RECT:
                     if (v->test || v->count >= (uint32_t)(v->pw << 12))
                         output = 0xffff;
                     else
                         output = 0;
+#if SID_POLYBLEP
+                    // Only touch the slow path within one sample of either edge (counter wrap / pulse width)
+                    if (v->blep_ok && ((((v->count + v->add) & 0xffffff) < (v->add << 1)) ||
+                                       (((v->count - (v->pw << 12) + v->add) & 0xffffff) < (v->add << 1))))
+                        output = blep_rect(output, v->count, v->pw, v->add, v->inv_add);
+#endif
                     break;
                 case WAVE_TRISAW:
                     output = ((u16*) 0x068A0000)[v->count >> 16];
@@ -976,19 +1178,38 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
                         output = 0;
                     break;
                 case WAVE_NOISE:
+#if SID_LFSR_NOISE
+                {
+                    uint32_t n = v->count >> 20;        // Noise clocks this sample (accumulator bit 19 rising edges)
+                    if (n)
+                    {
+                        v->count &= 0xfffff;
+                        v->noise = noise_clock(v, n);
+                    }
+                    output = v->noise;
+                }
+#else
                     if (v->count > 0x100000) {
                         output = v->noise = sid_random() << 8;
                         v->count &= 0xfffff;
                     } else
                         output = v->noise;
+#endif
                     break;
                 default:
                     output = 0x8000;
                     break;
             }
 
+#if SID_VOICE3_MUTE_FIX
+            // Voice 3 OFF only disconnects it from the direct output - the oscillator keeps running (for
+            // sync/ring/OSC3) and it still reaches the filter if routed there
+            if (v->mute && !(res_filt_bits & (1 << j)))
+                continue;
+#endif
+
             // Route voice through filter if selected
- 			if (res_filt & (1 << j))
+ 			if (res_filt_bits & (1 << j))
                 sum_output_filter += (int16)(output ^ 0x8000) * envelope;
             else
                 sum_output += (int16)(output ^ 0x8000) * envelope;
@@ -1001,9 +1222,20 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
         sum_output_filter = yn;
 
         int32_t ext_output = (sum_output - sum_output_filter + dc_offset) * master_volume;
-        ext_output >>= 13;
+        ext_output >>= SID_OUT_SHIFT;
 
-		// Write to buffer
+#if SID_SOFTCLIP
+        // Soft knee: linear up to +/-(32767-R), then a quadratic roll-off (R = 2^SID_SOFTCLIP_SHIFT) that reaches
+        // +/-32767 with zero slope - no sharp corner, unlike chopping the waveform flat. Only costs anything on loud peaks.
+        if (ext_output > (32767 - (1 << SID_SOFTCLIP_SHIFT)) || ext_output < -(32767 - (1 << SID_SOFTCLIP_SHIFT)))
+        {
+            int32_t mag = (ext_output < 0) ? -ext_output : ext_output;
+            int32_t d   = mag - (32767 - (1 << SID_SOFTCLIP_SHIFT));
+            mag = (d >= (2 << SID_SOFTCLIP_SHIFT)) ? 32767 : ((32767 - (1 << SID_SOFTCLIP_SHIFT)) + d - ((d * d) >> (SID_SOFTCLIP_SHIFT + 2)));
+            ext_output = (ext_output < 0) ? -mag : mag;
+        }
+#else
+        // Write to buffer
         if (ext_output & 0xFFFF8000) // Check clipping only if some high bits are set...
         {
             if (ext_output & 0x80000000) // Is negative?
@@ -1015,9 +1247,19 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
                 ext_output = 0x7fff;
             }
         }
+#endif
 
         *buf++ = ext_output;
+
+        // Advance the render clock by one output sample's worth of scanlines
+        r_frac += line_step;
+        r_int  += r_frac >> 16;
+        r_frac &= 0xffff;
     }
+
+    rl_int  = r_int;
+    rl_frac = r_frac;
+
     buf--; return *buf;
 }
 
@@ -1078,8 +1320,7 @@ DigitalRenderer::~DigitalRenderer()
 
 void DigitalRenderer::EmulateLine(void)
 {
-    sample_vol_filt[sample_in_ptr] = volume | ((res_filt & 7) << 4);
-    sample_in_ptr = (sample_in_ptr + 1) % SAMPLE_BUF_SIZE;
+    // Nothing to do per scanline any more - register writes are timestamped and queued (see SID.h)
 }
 
 void DigitalRenderer::Pause(void)

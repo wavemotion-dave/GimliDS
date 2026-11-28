@@ -82,7 +82,7 @@
 #include "1541d64.h"
 #include "CIA.h"
 
-uint8 fast_line_buffer[512] __attribute__((section(".dtcm"))) = {0};
+uint8 fast_line_buffer[512] __attribute__((aligned(4), section(".dtcm"))) = {0};
 
 // Tables for sprite X expansion
 uint16 ExpTable[256] __attribute__((section(".dtcm"))) = {
@@ -163,7 +163,7 @@ static union {
 } TextColorTable[16][16][16];
 
 static uint16 mc_color_lookup[4]        __attribute__((section(".dtcm")));
-static uint8 text_chunky_buf[40*8]      __attribute__((section(".dtcm")));
+static uint8 text_chunky_buf[40*8]      __attribute__((aligned(4), section(".dtcm")));
 static uint16 mx[8]                     __attribute__((section(".dtcm")));
 static uint8 mx8                        __attribute__((section(".dtcm")));
 static uint8 my[8]                      __attribute__((section(".dtcm")));
@@ -213,14 +213,14 @@ static uint8 mm1_color                  __attribute__((section(".dtcm")));    //
 static uint8 spr_color[8]               __attribute__((section(".dtcm")));    // Indices for MOB colors
 static uint32 ec_color_long             __attribute__((section(".dtcm")));    // ec_color expanded to 32 bits
 
-static uint8 matrix_line[40]            __attribute__((section(".dtcm")));    // Buffer for video line, read in Bad Lines
-static uint8 color_line[40]             __attribute__((section(".dtcm")));    // Buffer for color line, read in Bad Lines
+static uint8 matrix_line[40]            __attribute__((aligned(4), section(".dtcm")));
+static uint8 color_line[40]             __attribute__((aligned(4), section(".dtcm")));
 
 static uint8 *matrix_base               __attribute__((section(".dtcm")));    // Video matrix base
 static uint8 *char_base                 __attribute__((section(".dtcm")));    // Character generator base
 static uint8 *bitmap_base               __attribute__((section(".dtcm")));    // Bitmap base
 
-uint16 raster_y                  __attribute__((section(".dtcm")));     // Current raster line
+uint16 raster_y                         __attribute__((section(".dtcm")));     // Current raster line
 static uint16 irq_raster                __attribute__((section(".dtcm")));     // Interrupt raster line
 static uint16 dy_start                  __attribute__((section(".dtcm")));     // Comparison values for border logic
 static uint16 dy_stop                   __attribute__((section(".dtcm")));
@@ -548,7 +548,7 @@ void MOS6569::raster_irq(void)
  *  Read from VIC register
  */
 
-uint8 MOS6569::ReadRegister(uint16 adr)
+ITCM_CODE uint8 MOS6569::ReadRegister(uint16 adr)
 {
     switch (adr) {
         case 0x00: case 0x02: case 0x04: case 0x06:
@@ -634,7 +634,7 @@ uint8 MOS6569::ReadRegister(uint16 adr)
 /*
  *  Write to VIC register
  */
-void MOS6569::WriteRegister(uint16 adr, uint8 byte)
+ITCM_CODE void MOS6569::WriteRegister(uint16 adr, uint8 byte)
 {
     switch (adr) {
         case 0x00: case 0x02: case 0x04: case 0x06:
@@ -1036,6 +1036,70 @@ __attribute__ ((noinline))  ITCM_CODE void MOS6569::el_mc_idle(uint8 *p, uint8 *
 }
 
 
+// ---------------------------------------------------------------------------
+// Sprite paint helpers. Each paints one chunk of sprite bits (up to 32 pixels)
+// and returns the sprite-sprite collision bits it found. Kept as two small
+// non-inlined ITCM functions so the four sprite modes share code.
+// ---------------------------------------------------------------------------
+
+// Standard (hires) sprite pixels. 'bits' is MSB-first, one bit per pixel.
+// 'fm' is the foreground mask aligned so its bit 31 is pixel 0.
+static __attribute__((noinline)) ITCM_CODE unsigned spr_paint_std(uint8_t *p, uint8_t *q, uint32_t bits, uint32_t fm, uint8_t sbit, uint8_t color)
+{
+    unsigned coll = 0;
+    while (bits)
+    {
+        unsigned i = __builtin_clz(bits);       // Skip straight to the next set pixel
+        bits ^= 0x80000000u >> i;
+        uint8_t qi = q[i];
+        if (qi)
+            coll |= qi | sbit;                  // Obscured by higher-priority sprite
+        else if (!((fm << i) & 0x80000000u))
+            p[i] = color;                       // Not hidden behind foreground graphics
+        q[i] = qi | sbit;
+    }
+    return coll;
+}
+
+// Multicolor sprite pixels. 'bits' holds 2-bit pairs, MSB-first (each pair = 2 pixels).
+// 'lut32' packs the colors: byte1 = mm0 (01), byte2 = sprite color (10), byte3 = mm1 (11).
+static __attribute__((noinline)) ITCM_CODE unsigned spr_paint_mc(uint8_t *p, uint8_t *q, uint32_t bits, uint32_t fm, uint8_t sbit, uint32_t lut32)
+{
+    unsigned coll = 0;
+    unsigned i = 0;
+    while (bits)
+    {
+        unsigned z = __builtin_clz(bits) & ~1u; // Skip empty pairs
+        bits <<= z; fm <<= z; i += z;
+
+        uint8_t col = (lut32 >> ((bits >> 30) << 3)) & 0xff;
+
+        uint8_t q0 = q[i];                      // First pixel of the pair
+        if (q0)
+            coll |= q0 | sbit;
+        else if (!(fm & 0x80000000u))
+            p[i] = col;
+        q[i] = q0 | sbit;
+
+        uint8_t q1 = q[i+1];                    // Second pixel of the pair
+        if (q1)
+            coll |= q1 | sbit;
+        else if (!((fm << 1) & 0x80000000u))
+            p[i+1] = col;
+        q[i+1] = q1 | sbit;
+
+        bits <<= 2; fm <<= 2; i += 2;
+    }
+    return coll;
+}
+
+// Mask of every pixel covered by a non-zero multicolor pair (replaces plane0|plane1)
+static inline uint32_t mc_pixel_mask(uint32_t d)
+{
+    uint32_t m = (d | (d >> 1)) & 0x55555555u;
+    return m | (m << 1);
+}
+
 __attribute__ ((noinline))  ITCM_CODE void MOS6569::el_sprites(uint8 *chunky_ptr)
 {
     unsigned spr_coll=0, gfx_coll=0;
@@ -1043,255 +1107,95 @@ __attribute__ ((noinline))  ITCM_CODE void MOS6569::el_sprites(uint8 *chunky_ptr
     // -----------------------------------------
     // Allocate and zero sprite collision buffer
     // -----------------------------------------
-    uint8 spr_coll_buf[DISPLAY_X];
+    uint8 spr_coll_buf[DISPLAY_X] __attribute__((aligned(8)));
     u64* dest = (u64*)spr_coll_buf;
     for (int i=0; i<DISPLAY_X/16; i++) {*dest++ = 0;*dest++ = 0;}
 
     // Draw each active sprite
     for (unsigned snum = 0; snum < 8; ++snum)
     {
-        uint8_t sbit = 1 << snum;
+        const uint8_t sbit = 1 << snum;
 
-        // Is sprite visible?
-        if ((sprite_on & sbit) && mx[snum] < DISPLAY_X-32)
+        if (!(sprite_on & sbit)) continue;
+
+        const unsigned sx = mx[snum];
+        if (sx >= DISPLAY_X-32) continue;       // Not fully visible
+
+        // Fetch sprite data
+        uint8_t *sdatap = get_physical(matrix_base[0x3f8 + snum] << 6 | (mc[snum]*3));
+        uint32_t sdata = (*sdatap << 24) | (*(sdatap+1) << 16) | (*(sdatap+2) << 8);
+
+        if (!sdata) continue;                   // No data... no draw... no collision...
+
+        uint8_t *p = chunky_ptr + sx + 8;
+        uint8_t *q = spr_coll_buf + sx + 8;
+        const uint8_t color = spr_color[snum];
+
+        // Fetch foreground mask aligned to the sprite's first pixel
+        unsigned spr_mask_pos = sx + 8 - x_scroll;
+        unsigned sshift = spr_mask_pos & 7;
+
+        uint8_t *fmbp = fore_mask_buf + (spr_mask_pos / 8);
+        uint32_t fore_mask = (fmbp[0] << 24) | (fmbp[1] << 16) | (fmbp[2] << 8) | (fmbp[3] << 0);
+        fore_mask = (fore_mask << sshift) | (fmbp[4] >> (8-sshift));
+
+        const bool in_front = ((mdp & sbit) == 0);     // In front of graphics: ignore the foreground mask when painting
+
+        if (mxe & sbit)         // X-expanded
         {
-            uint8_t *p = chunky_ptr + mx[snum] + 8;
-            uint8_t *q = spr_coll_buf + mx[snum] + 8;
+            if (sx >= DISPLAY_X-56) continue;
 
-            // Fetch sprite data and mask
-            uint8_t *sdatap = get_physical(matrix_base[0x3f8 + snum] << 6 | (mc[snum]*3));
-            uint32_t sdata = (*sdatap << 24) | (*(sdatap+1) << 16) | (*(sdatap+2) << 8);
+            uint32_t fore_mask_r = (fmbp[4] << 24) | (fmbp[5] << 16) | (fmbp[6] << 8);
+            fore_mask_r <<= sshift;
 
-            if (!sdata) continue; // No data... no draw... no collision...
-
-            uint8_t color = spr_color[snum];
-
-            unsigned spr_mask_pos = mx[snum] + 8 - x_scroll;    // Sprite bit position in fore_mask_buf
-            unsigned sshift = spr_mask_pos & 7;
-
-            uint8_t *fmbp = fore_mask_buf + (spr_mask_pos / 8);
-            uint32_t fore_mask = (fmbp[0] << 24) | (fmbp[1] << 16) | (fmbp[2] << 8) | (fmbp[3] << 0);
-            fore_mask = (fore_mask << sshift) | (fmbp[4] >> (8-sshift));
-
-            if (mxe & sbit)        // X-expanded
+            if (mmc & sbit)     // X-expanded multicolor
             {
-                if (mx[snum] >= DISPLAY_X-56)
-                    continue;
+                uint32_t sdata_l = MultiExpTable[sdata >> 24 & 0xff] << 16 | MultiExpTable[sdata >> 16 & 0xff];
+                uint32_t sdata_r = MultiExpTable[sdata >> 8 & 0xff] << 16;
 
-                // Fetch extra sprite mask
-                uint32_t sdata_l = 0, sdata_r = 0;
-                uint32_t fore_mask_r = (fmbp[4] << 24) | (fmbp[5] << 16) | (fmbp[6] << 8);
-                fore_mask_r <<= sshift;
+                if ((fore_mask & mc_pixel_mask(sdata_l)) || (fore_mask_r & mc_pixel_mask(sdata_r)))
+                    gfx_coll |= sbit;
 
-                if (mmc & sbit)    // X-expanded multicolor mode
-                {
-                    uint32_t plane0_l, plane0_r, plane1_l, plane1_r;
+                if (in_front) { fore_mask = 0; fore_mask_r = 0; }
 
-                    // Expand sprite data
-                    sdata_l = MultiExpTable[sdata >> 24 & 0xff] << 16 | MultiExpTable[sdata >> 16 & 0xff];
-                    sdata_r = MultiExpTable[sdata >> 8 & 0xff] << 16;
-
-                    // Convert sprite chunky pixels to bitplanes
-                    plane0_l = (sdata_l & 0x55555555) | (sdata_l & 0x55555555) << 1;
-                    plane1_l = (sdata_l & 0xaaaaaaaa) | (sdata_l & 0xaaaaaaaa) >> 1;
-                    plane0_r = (sdata_r & 0x55555555) | (sdata_r & 0x55555555) << 1;
-                    plane1_r = (sdata_r & 0xaaaaaaaa) | (sdata_r & 0xaaaaaaaa) >> 1;
-
-                    // Collision with graphics?
-                    if ((fore_mask & (plane0_l | plane1_l)) || (fore_mask_r & (plane0_r | plane1_r))) {
-                        gfx_coll |= sbit;
-                    }
-
-                    // Mask sprite if in background
-                    if ((mdp & sbit) == 0) {
-                        fore_mask = 0;
-                        fore_mask_r = 0;
-                    }
-
-                    // Paint sprite
-                    for (unsigned i = 0; i < 32; ++i, plane0_l <<= 1, plane1_l <<= 1, fore_mask <<= 1)
-                    {
-                        uint8_t col;
-                        if (plane1_l & 0x80000000)
-                        {
-                            if (plane0_l & 0x80000000)
-                            {
-                                col = mm1_color;
-                            }
-                            else
-                            {
-                                col = color;
-                            }
-                        }
-                        else
-                        {
-                            if (plane0_l & 0x80000000)
-                            {
-                                col = mm0_color;
-                            }
-                            else
-                            {
-                                continue;
-                            }
-                        }
-
-                        if (q[i]) { // Obscured by higher-priority data?
-                            spr_coll |= q[i] | sbit;
-                        } else if ((fore_mask & 0x80000000) == 0) {
-                            p[i] = col;
-                        }
-                        q[i] |= sbit;
-                    }
-                    for (unsigned i = 32; i < 48; ++i, plane0_r <<= 1, plane1_r <<= 1, fore_mask_r <<= 1) {
-                        uint8_t col;
-                        if (plane1_r & 0x80000000) {
-                            if (plane0_r & 0x80000000) {
-                                col = mm1_color;
-                            } else {
-                                col = color;
-                            }
-                        } else {
-                            if (plane0_r & 0x80000000) {
-                                col = mm0_color;
-                            } else {
-                                continue;
-                            }
-                        }
-                        if (q[i]) { // Obscured by higher-priority data?
-                            spr_coll |= q[i] | sbit;
-                        } else if ((fore_mask_r & 0x80000000) == 0) {
-                            p[i] = col;
-                        }
-                        q[i] |= sbit;
-                    }
-
-                }
-                else           // X-expanded standard mode
-                {
-                    // Expand sprite data
-                    sdata_l = ExpTable[sdata >> 24 & 0xff] << 16 | ExpTable[sdata >> 16 & 0xff];
-                    sdata_r = ExpTable[sdata >> 8 & 0xff] << 16;
-
-                    // Collision with graphics?
-                    if ((fore_mask & sdata_l) || (fore_mask_r & sdata_r)) {
-                        gfx_coll |= sbit;
-                    }
-
-                    // Mask sprite if in background
-                    if ((mdp & sbit) == 0) {
-                        fore_mask = 0;
-                        fore_mask_r = 0;
-                    }
-
-                    // Paint sprite
-                    if (sdata_l)
-                    for (unsigned i = 0; i < 32; ++i, sdata_l <<= 1, fore_mask <<= 1)
-                    {
-                        if (sdata_l & 0x80000000) {
-                            if (q[i]) { // Obscured by higher-priority data?
-                                spr_coll |= q[i] | sbit;
-                            } else if ((fore_mask & 0x80000000) == 0) {
-                                p[i] = color;
-                            }
-                            q[i] |= sbit;
-                        }
-                    }
-
-                    if (sdata_r)
-                    for (unsigned i = 32; i < 48; ++i, sdata_r <<= 1, fore_mask_r <<= 1)
-                    {
-                        if (sdata_r & 0x80000000)
-                        {
-                            if (q[i]) { // Obscured by higher-priority data?
-                                spr_coll |= q[i] | sbit;
-                            } else if ((fore_mask_r & 0x80000000) == 0) {
-                                p[i] = color;
-                            }
-                            q[i] |= sbit;
-                        }
-                    }
-                }
+                uint32_t lut32 = ((uint32_t)mm0_color << 8) | ((uint32_t)color << 16) | ((uint32_t)mm1_color << 24);
+                spr_coll |= spr_paint_mc(p,      q,      sdata_l, fore_mask,   sbit, lut32);
+                spr_coll |= spr_paint_mc(p + 32, q + 32, sdata_r, fore_mask_r, sbit, lut32);
             }
-            else   // Unexpanded
+            else                // X-expanded standard
             {
-                if (mmc & sbit) // Unexpanded multicolor mode
-                {
-                    uint32_t plane0, plane1;
+                uint32_t sdata_l = ExpTable[sdata >> 24 & 0xff] << 16 | ExpTable[sdata >> 16 & 0xff];
+                uint32_t sdata_r = ExpTable[sdata >> 8 & 0xff] << 16;
 
-                    // Convert sprite chunky pixels to bitplanes
-                    plane0 = (sdata & 0x55555555) | (sdata & 0x55555555) << 1;
-                    plane1 = (sdata & 0xaaaaaaaa) | (sdata & 0xaaaaaaaa) >> 1;
+                if ((fore_mask & sdata_l) || (fore_mask_r & sdata_r))
+                    gfx_coll |= sbit;
 
-                    // Collision with graphics?
-                    if (fore_mask & (plane0 | plane1)) {
-                        gfx_coll |= sbit;
-                    }
+                if (in_front) { fore_mask = 0; fore_mask_r = 0; }
 
-                    // Mask sprite if in background
-                    if ((mdp & sbit) == 0) {
-                        fore_mask = 0;
-                    }
+                spr_coll |= spr_paint_std(p,      q,      sdata_l, fore_mask,   sbit, color);
+                spr_coll |= spr_paint_std(p + 32, q + 32, sdata_r, fore_mask_r, sbit, color);
+            }
+        }
+        else                    // Unexpanded
+        {
+            if (mmc & sbit)     // Unexpanded multicolor
+            {
+                if (fore_mask & mc_pixel_mask(sdata))
+                    gfx_coll |= sbit;
 
-                    // Paint sprite
-                    for (unsigned i = 0; i < 24; ++i, plane0 <<= 1, plane1 <<= 1, fore_mask <<= 1)
-                    {
-                        uint8_t col;
-                        if (plane1 & 0x80000000)
-                        {
-                            if (plane0 & 0x80000000)
-                            {
-                                col = mm1_color;
-                            }
-                            else
-                            {
-                                col = color;
-                            }
-                        }
-                        else
-                        {
-                            if (plane0 & 0x80000000)
-                            {
-                                col = mm0_color;
-                            }
-                            else
-                            {
-                                continue;
-                            }
-                        }
-                        if (q[i]) { // Obscured by higher-priority data?
-                            spr_coll |= q[i] | sbit;
-                        } else if ((fore_mask & 0x80000000) == 0) {
-                            p[i] = col;
-                        }
-                        q[i] |= sbit;
-                    }
-                }
-                else    // Unexpanded standard mode
-                {
-                    // Collision with graphics?
-                    if (fore_mask & sdata) {
-                        gfx_coll |= sbit;
-                    }
+                if (in_front) fore_mask = 0;
 
-                    // Mask sprite if in background
-                    if ((mdp & sbit) == 0) {
-                        fore_mask = 0;
-                    }
+                uint32_t lut32 = ((uint32_t)mm0_color << 8) | ((uint32_t)color << 16) | ((uint32_t)mm1_color << 24);
+                spr_coll |= spr_paint_mc(p, q, sdata, fore_mask, sbit, lut32);
+            }
+            else                // Unexpanded standard
+            {
+                if (fore_mask & sdata)
+                    gfx_coll |= sbit;
 
-                    // Paint sprite
-                    for (unsigned i = 0; i < 24; ++i, sdata <<= 1, fore_mask <<= 1)
-                    {
-                        if (sdata & 0x80000000)
-                        {
-                            if (q[i]) {     // Obscured by higher-priority data?
-                                spr_coll |= q[i] | sbit;
-                            } else if ((fore_mask & 0x80000000) == 0) {
-                                p[i] = color;
-                            }
-                            q[i] |= sbit;
-                        }
-                    }
-                }
+                if (in_front) fore_mask = 0;
+
+                spr_coll |= spr_paint_std(p, q, sdata, fore_mask, sbit, color);
             }
         }
     }
@@ -1375,10 +1279,33 @@ spr_off:
     return (num_sprites << 1); // Each num_sprites is ~2 actual cycles with some overhead - this is NOT exact
 }
 
+static inline void copy_ldm_320(void *dst, const void *src)   // 10 x 32 bytes
+{
+    int n = 10;
+    asm volatile(
+        "1: ldmia %1!, {r3-r10}\n\t"
+        "   stmia %0!, {r3-r10}\n\t"
+        "   subs  %2, %2, #1\n\t"
+        "   bne   1b"
+        : "+r"(dst), "+r"(src), "+r"(n)
+        :: "r3","r4","r5","r6","r7","r8","r9","r10","memory","cc");
+}
+
+static inline void copy_ldm_40(void *dst, const void *src)    // bad-line fetch
+{
+    asm volatile(
+        "ldmia %1!, {r3-r10}\n\t"
+        "stmia %0!, {r3-r10}\n\t"
+        "ldmia %1,  {r3-r4}\n\t"
+        "stmia %0,  {r3-r4}"
+        : "+r"(dst), "+r"(src)
+        :: "r3","r4","r5","r6","r7","r8","r9","r10","memory");
+}
+
 /*
  *  Emulate one raster line
  */
-int MOS6569::EmulateLine(void)
+ITCM_CODE int MOS6569::EmulateLine(void)
 {
     int cycles_left = CPU_CYCLES_PER_LINE_PAL + CycleDeltas[myConfig.cpuCycles];    // Cycles left for CPU
     u8 is_bad_line = false;
@@ -1438,19 +1365,12 @@ int MOS6569::EmulateLine(void)
             uint8 *cp = color_line;
             uint8 *mbp = matrix_base + vc;
             uint8 *crp = color_ram + vc;
-
+            
             // If we're on a 32-bit boundary, copy faster...
             if ((((u32)mbp & 3) == 0) && (((u32)crp & 3) == 0))
             {
-                uint32 *mp32 = (uint32 *) mp;
-                uint32 *cp32 = (uint32 *) cp;
-                uint32 *mbp32 = (uint32 *) mbp;
-                uint32 *crp32 = (uint32 *) crp;
-                for (int i=0; i<10; i++)
-                {
-                    *mp32++ = *mbp32++;
-                    *cp32++ = *crp32++;
-                }
+                copy_ldm_40(mp, mbp);
+                copy_ldm_40(cp, crp);
             }
             else // Copy slower...
             {
@@ -1490,7 +1410,8 @@ int MOS6569::EmulateLine(void)
                         {
                             el_std_text(text_chunky_buf, char_base + rc, r);
                             // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            copy_ldm_320(p, text_chunky_buf);
+                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1503,7 +1424,8 @@ int MOS6569::EmulateLine(void)
                         {
                             el_mc_text(text_chunky_buf, char_base + rc, r);
                             // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            copy_ldm_320(p, text_chunky_buf);
+                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1515,8 +1437,9 @@ int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_std_bitmap(text_chunky_buf, bitmap_base + (vc << 3) + rc, r);
+                            copy_ldm_320(p, text_chunky_buf);
                             // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1529,7 +1452,8 @@ int MOS6569::EmulateLine(void)
                         {
                             el_mc_bitmap(text_chunky_buf, bitmap_base + (vc << 3) + rc, r);
                             // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            copy_ldm_320(p, text_chunky_buf);
+                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1542,7 +1466,8 @@ int MOS6569::EmulateLine(void)
                         {
                             el_ecm_text(text_chunky_buf, char_base + rc, r);
                             // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            copy_ldm_320(p, text_chunky_buf);
+                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {

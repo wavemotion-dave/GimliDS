@@ -193,6 +193,14 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 ```
 ## Change Log
+Version 1.8 release 28-Nov-2026 by wavemotion-dave
+  * SID now has timestamped write queue. This prevents dropped or jittered notes and the half-updated pitch/filter races that likely caused stray beeps and harsh noise.
+  * SID now uses band-limited oscillators: PolyBLEP on saw and pulse edges cut aliasing energy by roughly 15–19 dB. Hard-sync resets now land at the exact sub-sample position, which added about 9 dB more once PolyBLEP was on.
+  * SID now uses a real 23-bit LFSR, which is darker at high pitches and handles more than one clock per sample. "Voice 3 off" now only mutes the output, so the oscillator keeps running as a sync or ring source.
+  * SID adds a loud-chord limiter and housekeeping: a soft knee (SID_SOFTCLIP) replaces the hard clip and gave about 4 dB less high-frequency distortion on clipped chords.
+  * Sprite rendering and video copy loops optimized to gain back about 10% CPU which offsets the SID improvements (with a little extra CPU power to spare!).
+  * DS-Lite upgrades from 19.5KHz to 24KHz on SID output to improve sound.
+
 Version 1.7a release 22-Oct-2026 by wavemotion-dave
   * Hotfix for DS-Lite/Phat save of configuration and save states. Compression algorithm could run out of memory!
 

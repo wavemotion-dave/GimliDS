@@ -42,6 +42,42 @@
 
 extern uint8 regs[32];
 extern uint8 last_sid_byte;
+
+// -------------------------------------------------------------------------------------
+// Timestamped SID register-write queue.
+//   Producer: the emulation (MOS6581::WriteRegister) - stamps each write with the current
+//             emulated scanline count.
+//   Consumer: the audio mix callback (DigitalRenderer::calc_buffer) - applies each write
+//             at the output sample that corresponds to that scanline.
+// Single producer / single consumer, so volatile head/tail is sufficient on the ARM9.
+// -------------------------------------------------------------------------------------
+#define SID_Q_SIZE   2048                   // Must be a power of 2
+#define SID_Q_MASK   (SID_Q_SIZE-1)
+
+struct SIDEvent {
+    uint32_t line;                          // Emulated scanline count when the write happened
+    uint8_t  reg;                           // SID register 0..24
+    uint8_t  val;                           // Value written
+};
+
+extern SIDEvent sid_q[SID_Q_SIZE];
+extern volatile uint32_t sid_q_head;        // Next slot the emulation will write
+extern volatile uint32_t sid_q_tail;        // Next slot the audio callback will read
+extern volatile uint32_t sid_q_flush_to;    // Reset/SetState: discard everything older than this
+extern volatile uint8_t  sid_q_flush_req;
+extern uint32_t sid_emu_line;               // Free-running count of emulated scanlines
+
+static inline void sid_queue_push(uint8_t reg, uint8_t val)
+{
+    uint32_t h = sid_q_head;
+    if ((h - sid_q_tail) >= SID_Q_SIZE) return;     // Full - drop the newest write rather than block
+    SIDEvent *e = &sid_q[h & SID_Q_MASK];
+    e->line = sid_emu_line;
+    e->reg  = reg;
+    e->val  = val;
+    asm volatile("" ::: "memory");                  // Data must be written before head is published
+    sid_q_head = h + 1;
+}
 extern int16_t EGDivTable[16];    // Clock divisors for A/D/R settings
 extern uint8_t EGDRShift[256];    // For exponential approximation of D/R
 
@@ -205,10 +241,9 @@ inline void MOS6581::EmulateLine(int cycles)
             break;
     }
     
-    if (the_renderer != NULL)
-    {
-        the_renderer->EmulateLine();
-    }
+    // One more emulated scanline has gone by. The renderer needs no per-line work any more: it
+    // consumes the timestamped register-write queue (see sid_queue_push) from the audio callback.
+    sid_emu_line++;
 }
 
 
@@ -259,11 +294,13 @@ inline void MOS6581::WriteRegister(uint16 adr, uint8 byte)
         }
     }    
     
+    // Queue the write for the audio side. A write that repeats the previous value of the same
+    // register is a no-op for the renderer, so it is not queued (keeps $D418 digis cheap).
+    if (adr <= 24 && the_renderer != NULL && regs[adr] != byte)
+        sid_queue_push((uint8_t)adr, byte);
+
     // Keep a local copy of the register values
     last_sid_byte = regs[adr] = byte;
-
-    if (the_renderer != NULL)
-        the_renderer->WriteRegister(adr, byte);
 }
 
 #endif

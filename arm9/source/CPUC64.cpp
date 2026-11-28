@@ -342,7 +342,7 @@ __attribute__ ((noinline)) void MOS6510::write_byte_io(uint16 adr, uint8 byte)
 }
 
 
-ITCM_CODE void MOS6510::write_byte_flash(uint16 adr, uint8 byte)
+ITCM_CODE __attribute__ ((noinline)) void MOS6510::write_byte_flash(uint16 adr, uint8 byte)
 {
     if (MemMap[adr>>12])
     {

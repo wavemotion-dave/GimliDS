@@ -482,6 +482,19 @@ int init_graphics(void)
     return TRUE;
 }
 
+static inline void copy_ldm_352(void *dst, const void *src)   // 11 x 32 bytes
+{
+    int n = 11;
+    asm volatile(
+        "1: ldmia %1!, {r3-r10}\n\t"
+        "   stmia %0!, {r3-r10}\n\t"
+        "   subs  %2, %2, #1\n\t"
+        "   bne   1b"
+        : "+r"(dst), "+r"(src), "+r"(n)
+        :: "r3","r4","r5","r6","r7","r8","r9","r10","memory","cc");
+}
+
+
 /*
  *  Redraw one raster line of the bitmap to the LCD
  */
@@ -490,12 +503,7 @@ __attribute__ ((noinline)) ITCM_CODE void C64Display::UpdateRasterLine(int raste
     // Output the raster line to the LCD...
     u64 *dest = (uint64_t*)((u32)0x06000010 + (512*(raster-FIRST_DISP_LINE)));
     u64 *source = (u64*) (src+16);
-
-    for (int i=0; i<22; i++) // 352 pixels is 320 main pixels and 16 pixel borders. Good enough for DS since we can't really show much of the border anyway.
-    {
-        *dest++ = *source++;
-        *dest++ = *source++;
-    }
+    copy_ldm_352(dest, source);
 }
 
 //*****************************************************************************
