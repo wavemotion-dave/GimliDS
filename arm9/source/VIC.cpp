@@ -1104,9 +1104,9 @@ __attribute__ ((noinline))  ITCM_CODE void MOS6569::el_sprites(uint8 *chunky_ptr
 {
     unsigned spr_coll=0, gfx_coll=0;
 
-    // -----------------------------------------
+    // -------------------------------------------
     // Allocate and zero sprite collision buffer
-    // -----------------------------------------
+    // -------------------------------------------
     uint8 spr_coll_buf[DISPLAY_X] __attribute__((aligned(8)));
     u64* dest = (u64*)spr_coll_buf;
     for (int i=0; i<DISPLAY_X/16; i++) {*dest++ = 0;*dest++ = 0;}
@@ -1409,9 +1409,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_std_text(text_chunky_buf, char_base + rc, r);
-                            // Experimentally, this is slightly faster than memcpy()
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
                             copy_ldm_320(p, text_chunky_buf);
-                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1423,9 +1422,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_mc_text(text_chunky_buf, char_base + rc, r);
-                            // Experimentally, this is slightly faster than memcpy()
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
                             copy_ldm_320(p, text_chunky_buf);
-                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1438,8 +1436,7 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         {
                             el_std_bitmap(text_chunky_buf, bitmap_base + (vc << 3) + rc, r);
                             copy_ldm_320(p, text_chunky_buf);
-                            // Experimentally, this is slightly faster than memcpy()
-                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
                         }
                         else
                         {
@@ -1451,9 +1448,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_mc_bitmap(text_chunky_buf, bitmap_base + (vc << 3) + rc, r);
-                            // Experimentally, this is slightly faster than memcpy()
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
                             copy_ldm_320(p, text_chunky_buf);
-                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1465,9 +1461,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_ecm_text(text_chunky_buf, char_base + rc, r);
-                            // Experimentally, this is slightly faster than memcpy()
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
                             copy_ldm_320(p, text_chunky_buf);
-                            //u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
                         }
                         else
                         {
@@ -1493,8 +1488,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_std_idle(text_chunky_buf, r);
-                            // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
+                            copy_ldm_320(p, text_chunky_buf);
                         }
                         else
                         {
@@ -1506,8 +1501,8 @@ ITCM_CODE int MOS6569::EmulateLine(void)
                         if (x_scroll & 3)
                         {
                             el_mc_idle(text_chunky_buf, r);
-                            // Experimentally, this is slightly faster than memcpy()
-                            u64 *dest=(u64*)p;  u64 *src=(u64*)text_chunky_buf; for (int i=0; i<40; i++) *dest++ = *src++;
+                            // Experimentally, this is faster than memcpy() - specialized and in ITCM
+                            copy_ldm_320(p, text_chunky_buf);
                         }
                         else
                         {

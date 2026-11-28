@@ -335,6 +335,10 @@ const uint32 SID_CYCLES_FIX_DSI = ((SID_FREQ << 11)/SAMPLE_FREQ_DSI)<<5;  // # o
 #ifndef SID_POLYBLEP
 #define SID_POLYBLEP         1  // Band-limit the saw and pulse edges (big reduction in aliasing, small CPU cost)
 #endif
+#ifndef SID_MODE_XFADE
+#define SID_MODE_XFADE       1  // When the filter mode (LP/BP/HP) changes, fade from the old filter to the new over ~4 ms instead of
+                                // restarting the filter from zero (which clicks). Only costs anything for those few milliseconds.
+#endif
 
 // SID waveforms (some of them :-)
 enum {
@@ -439,6 +443,13 @@ private:
     FixPoint d1, d2, g1, g2;
     int32 xn1, xn2, yn1, yn2;       // can become very large
     FixPoint sidquot;
+#if SID_MODE_XFADE
+    FixPoint o_ampl, o_d1, o_d2, o_g1, o_g2;    // Outgoing filter (kept running during a mode-change crossfade)
+    int32 oxn1, oxn2, oyn1, oyn2;
+    int32 xf_w, xf_step;                        // Weight of the new filter (Q16) and its per-sample increment
+    bool  xf_active;
+    int32 xf_blend(int32 raw, int32 new_out);
+#endif
 #ifdef PRECOMPUTE_RESONANCE
     FixPoint resonanceLP[257];
     FixPoint resonanceHP[257];
@@ -703,6 +714,13 @@ void DigitalRenderer::Reset(void)
     f_ampl = FixNo(1);
     d1 = d2 = g1 = g2 = 0;
     xn1 = xn2 = yn1 = yn2 = 0;
+#if SID_MODE_XFADE
+    o_ampl = o_d1 = o_d2 = o_g1 = o_g2 = 0;
+    oxn1 = oxn2 = oyn1 = oyn2 = 0;
+    xf_w = 0;
+    xf_step = 65536 / ((isDSiMode() ? SAMPLE_FREQ_DSI : SAMPLE_FREQ) / 250);    // ~4 ms
+    xf_active = false;
+#endif
 
     // -------------------------------------------------------------------
     // Copy sawtooth tables to VRAM where they are a bit faster to access
@@ -818,6 +836,13 @@ void DigitalRenderer::WriteRegister(uint16 adr, uint8 byte)
             volume = byte & 0xf;
             voice[2].mute = byte & 0x80;
             if (((byte >> 4) & 7) != f_type) {
+#if SID_MODE_XFADE
+                // Keep the outgoing filter (coefficients and state) running and fade to the new one
+                o_ampl = f_ampl; o_d1 = d1; o_d2 = d2; o_g1 = g1; o_g2 = g2;
+                oxn1 = xn1; oxn2 = xn2; oyn1 = yn1; oyn2 = yn2;
+                xf_w = 0;
+                xf_active = true;
+#endif
                 f_type = (byte >> 4) & 7;
                 xn1 = xn2 = yn1 = yn2 = 0;
                 calc_filter();
@@ -994,6 +1019,23 @@ SID_COLD static uint32_t noise_clock(DRVoice *v, uint32_t n)
     // Output taps: bits 22,20,16,13,11,7,4,2 -> top 8 bits of the 16-bit waveform
     return ((s & 0x400000) >> 7) | ((s & 0x100000) >> 6) | ((s & 0x010000) >> 3) | ((s & 0x002000) >> 1)
          |  (s & 0x000800)       | ((s & 0x000080) << 3) | ((s & 0x000010) << 5) | ((s & 0x000004) << 6);
+}
+#endif
+
+#if SID_MODE_XFADE
+// Runs the outgoing filter for one sample and blends it into the new filter's output. Only called for the
+// few milliseconds after a filter-mode change, so it lives in main RAM (not ITCM).
+SID_COLD int32 DigitalRenderer::xf_blend(int32 raw, int32 new_out)
+{
+    int32 xn = o_ampl.imul(raw);
+    int32 yn = xn+o_d1.imul(oxn1)+o_d2.imul(oxn2)-o_g1.imul(oyn1)-o_g2.imul(oyn2);
+    oyn2 = oyn1; oyn1 = yn; oxn2 = oxn1; oxn1 = xn;
+
+    int32 out = yn + (int32)(((int64_t)(new_out - yn) * xf_w) >> 16);
+    xf_w += xf_step;
+    if (xf_w >= 65536)
+        xf_active = false;
+    return out;
 }
 #endif
 
@@ -1216,10 +1258,17 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
         }
 
         // Filter
+#if SID_MODE_XFADE
+        int32 raw_in = sum_output_filter;
+#endif
         int32 xn = cf_ampl.imul(sum_output_filter);
         int32 yn = xn+cd1.imul(xn1)+cd2.imul(xn2)-cg1.imul(yn1)-cg2.imul(yn2);
         yn2 = yn1; yn1 = yn; xn2 = xn1; xn1 = xn;
         sum_output_filter = yn;
+#if SID_MODE_XFADE
+        if (__builtin_expect(xf_active, 0))
+            sum_output_filter = xf_blend(raw_in, yn);
+#endif
 
         int32_t ext_output = (sum_output - sum_output_filter + dc_offset) * master_volume;
         ext_output >>= SID_OUT_SHIFT;
