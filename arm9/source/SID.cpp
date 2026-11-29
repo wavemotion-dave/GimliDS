@@ -111,6 +111,7 @@ MOS6581::MOS6581(C64 *c64) : the_c64(c64)
     the_renderer = NULL;
     for (int i=0; i<32; i++)
         regs[i] = 0;
+    fake_v2_count = 0;
 
     // Open the renderer
     open_close_renderer(SIDTYPE_NONE, SIDTYPE_DIGITAL);
@@ -140,6 +141,7 @@ void MOS6581::Reset(void)
     }
     last_sid_byte = 0;
     fake_v3_count = 0x555555;
+    fake_v2_count = 0;
     sid_random_seed = 1;
     sid_queue_flush();
 
@@ -239,7 +241,7 @@ void MOS6581::GetState(MOS6581State *ss)
     ss->spare1 = 0;
     ss->spare2 = 0;
     ss->spare3 = 0;
-    ss->spare4 = 0;
+    ss->spare4 = fake_v2_count;     // Was unused: voice 2 phase (old save states hold 0 here, which is fine)
 }
 
 
@@ -279,6 +281,7 @@ void MOS6581::SetState(MOS6581State *ss)
     regs[24] = ss->mode_vol;
 
     fake_v3_count = ss->v3_count;
+    fake_v2_count = ss->spare4 & 0xffffff;
     fake_v3_eg_level = ss->v3_eg_level;
     fake_v3_eg_state = ss->v3_eg_state;
     sid_random_seed = ss->sid_seed;
@@ -335,12 +338,26 @@ const uint32 SID_CYCLES_FIX_DSI = ((SID_FREQ << 11)/SAMPLE_FREQ_DSI)<<5;  // # o
 #ifndef SID_POLYBLEP
 #define SID_POLYBLEP         1  // Band-limit the saw and pulse edges (big reduction in aliasing, small CPU cost)
 #endif
+#ifndef SID_SPREAD_WRITES
+#define SID_SPREAD_WRITES    1  // When 2+ SID writes were stamped with the same scanline, spread them across that line (in order) instead of
+                                // applying them all on the same output sample. A line with one write behaves exactly as before.
+#endif
+#ifndef SID_SPREAD_SPAN
+#define SID_SPREAD_SPAN      65536  // How much of the line to spread over: 65536 = the whole line, 32768 = the first half, and so on
+#endif
+#ifndef SID_DIGI_BOOST
+#define SID_DIGI_BOOST       2  // Level of $D418 volume-register samples (digi drums/speech). 1 = the old level. A real 6581 is roughly 16-24.
+                                // Keep this at 32 or below. Needs SID_DC_BLOCK so the extra DC offset doesn't eat the headroom.
+#endif
+#ifndef SID_DC_BLOCK
+#define SID_DC_BLOCK         1  // ~15 Hz high-pass on the output: removes the steady DC offset (like the real chip's output coupling)
+#endif
 #ifndef SID_MODE_XFADE
 #define SID_MODE_XFADE       1  // When the filter mode (LP/BP/HP) changes, fade from the old filter to the new over ~4 ms instead of
                                 // restarting the filter from zero (which clicks). Only costs anything for those few milliseconds.
 #endif
 
-// SID waveforms (some of them :-)
+// SID waveforms
 enum {
     WAVE_NONE,
     WAVE_TRI,
@@ -425,6 +442,7 @@ public:
 private:
     void init_sound(void);
     void calc_filter(void);
+    friend class MOS6581;           // read_osc3() uses the combined-waveform tables below
     uint8 volume;                   // Master volume
     uint8_t res_filt;				// RES/FILT register
 
@@ -443,6 +461,9 @@ private:
     FixPoint d1, d2, g1, g2;
     int32 xn1, xn2, yn1, yn2;       // can become very large
     FixPoint sidquot;
+#if SID_DC_BLOCK
+    int32 dcb_est;                  // Output DC-blocker state (running DC estimate, scaled up by 2^shift)
+#endif
 #if SID_MODE_XFADE
     FixPoint o_ampl, o_d1, o_d2, o_g1, o_g2;    // Outgoing filter (kept running during a mode-change crossfade)
     int32 oxn1, oxn2, oyn1, oyn2;
@@ -714,6 +735,9 @@ void DigitalRenderer::Reset(void)
     f_ampl = FixNo(1);
     d1 = d2 = g1 = g2 = 0;
     xn1 = xn2 = yn1 = yn2 = 0;
+#if SID_DC_BLOCK
+    dcb_est = 0;
+#endif
 #if SID_MODE_XFADE
     o_ampl = o_d1 = o_d2 = o_g1 = o_g2 = 0;
     oxn1 = oxn2 = oyn1 = oyn2 = 0;
@@ -1039,6 +1063,36 @@ SID_COLD int32 DigitalRenderer::xf_blend(int32 raw, int32 new_out)
 }
 #endif
 
+#if SID_SPREAD_WRITES
+static uint32_t sq_line __attribute__((section(".dtcm")));   // Scanline of the group of same-line writes being consumed
+static uint32_t sq_idx  __attribute__((section(".dtcm")));   // How many of that group have been applied
+static uint32_t sq_k    __attribute__((section(".dtcm")));   // How many there are in the group (0 = no group in progress)
+static uint32_t sq_frac __attribute__((section(".dtcm")));   // Position within the line (16 bits) of the group's next write
+
+// Called when the oldest unapplied write is due: count the writes that share its scanline.
+// (The render clock runs well behind the emulation, so every write for a due line is already queued.)
+SID_COLD static void sq_group_start(uint32_t t)
+{
+    uint32_t line = sid_q[t & SID_Q_MASK].line;
+    uint32_t k = 1;
+    for (uint32_t u = t + 1; u != sid_q_head && sid_q[u & SID_Q_MASK].line == line; u++)
+        k++;
+    sq_line = line;
+    sq_k    = k;
+    sq_idx  = 0;
+    sq_frac = 0;
+}
+
+// One write of the group has been applied: move on to the next slot, or finish the group
+SID_COLD static void sq_group_next(void)
+{
+    if (++sq_idx >= sq_k)
+        sq_k = 0;
+    else
+        sq_frac = (sq_idx * SID_SPREAD_SPAN) / sq_k;
+}
+#endif
+
 ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
 {
     // Pick up writes that Reset()/SetState() asked us to discard
@@ -1046,6 +1100,9 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
     {
         sid_q_tail = sid_q_flush_to;
         sid_q_flush_req = 0;
+#if SID_SPREAD_WRITES
+        sq_k = 0;
+#endif
     }
 
     // Local copies of the filter coefficients and the two registers read every sample. They only change
@@ -1056,7 +1113,11 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
     uint8_t res_filt_bits = res_filt & 7;
 
     // Output DC offset
-    int32_t dc_offset = 0x100000;
+    int32_t dc_offset = 0x100000 * SID_DIGI_BOOST;
+#if SID_DC_BLOCK
+    int32_t dc_est = dcb_est;
+    const int dc_shift = isDSiMode() ? 9 : 8;       // Corner about 15 Hz at either sample rate
+#endif
 
     count >>= 1;    // 16 bit mono output, count is in bytes
 
@@ -1084,12 +1145,32 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
         {
             uint32_t t = sid_q_tail;
             bool dirty = false;
+#if SID_SPREAD_WRITES
+            while (t != sid_q_head)
+            {
+                if (sq_k == 0)                                              // Not inside a group: is the next write due yet?
+                {
+                    if ((int32_t)(sid_q[t & SID_Q_MASK].line - r_int) > 0)
+                        break;
+                    sq_group_start(t);
+                }
+                int32_t dl = (int32_t)(sq_line - r_int);
+                if (dl > 0 || (dl == 0 && sq_frac > r_frac))                // This write's slot within its line hasn't come yet
+                    break;
+
+                DigitalRenderer::WriteRegister(sid_q[t & SID_Q_MASK].reg, sid_q[t & SID_Q_MASK].val);
+                t++;
+                dirty = true;
+                sq_group_next();
+            }
+#else
             while (t != sid_q_head && (int32_t)(sid_q[t & SID_Q_MASK].line - r_int) <= 0)
             {
                 DigitalRenderer::WriteRegister(sid_q[t & SID_Q_MASK].reg, sid_q[t & SID_Q_MASK].val);
                 t++;
                 dirty = true;
             }
+#endif
             sid_q_tail = t;
 
             if (dirty)  // A write may have changed the filter, master volume or filter routing
@@ -1273,6 +1354,11 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
         int32_t ext_output = (sum_output - sum_output_filter + dc_offset) * master_volume;
         ext_output >>= SID_OUT_SHIFT;
 
+#if SID_DC_BLOCK
+        ext_output -= (dc_est >> dc_shift);     // Subtract the running DC estimate...
+        dc_est += ext_output;                   // ...and let the estimate follow what is left (one-pole high-pass, no dead band)
+#endif
+
 #if SID_SOFTCLIP
         // Soft knee: linear up to +/-(32767-R), then a quadratic roll-off (R = 2^SID_SOFTCLIP_SHIFT) that reaches
         // +/-32767 with zero slope - no sharp corner, unlike chopping the waveform flat. Only costs anything on loud peaks.
@@ -1308,6 +1394,9 @@ ITCM_CODE int16 DigitalRenderer::calc_buffer(int16 *buf, long count)
 
     rl_int  = r_int;
     rl_frac = r_frac;
+#if SID_DC_BLOCK
+    dcb_est = dc_est;
+#endif
 
     buf--; return *buf;
 }
@@ -1408,31 +1497,51 @@ void MOS6581::open_close_renderer(int old_type, int new_type)
  *  Simulate oscillator 3 read-back
  */
 uint8_t MOS6581::read_osc3() const
- {
-    uint8_t v3_ctrl = regs[0x12];   // Voice 3 control register
-    if (v3_ctrl & 0x10) {           // Triangle wave
-        // TODO: ring modulation from voice 2
-        if (fake_v3_count & 0x800000) {
-            return (fake_v3_count >> 15) ^ 0xff;
-        } else {
-            return fake_v3_count >> 15;
+{
+    const uint8_t  v3_ctrl = regs[0x12];            // Voice 3 control register
+    const uint32_t count   = fake_v3_count;
+    const uint32_t pw      = ((regs[0x11] & 0x0f) << 8) | regs[0x10];
+
+    switch (v3_ctrl >> 4)                           // Waveform select bits (triangle, saw, pulse, noise)
+    {
+        case 0x1:   // Triangle
+        {
+            uint32_t fold = count;
+            if (v3_ctrl & 0x04)                     // Ring modulation: voice 2's MSB flips the fold of voice 3's triangle
+                fold ^= fake_v2_count;
+            if (fold & 0x800000)
+                return (count >> 15) ^ 0xff;
+            else
+                return count >> 15;
         }
-    } else if (v3_ctrl & 0x20) {    // Sawtooth wave
-        return fake_v3_count >> 16;
-    } else if (v3_ctrl & 0x40) {    // Rectangle wave
-        uint32_t pw = ((regs[0x11] & 0x0f) << 8) | regs[0x10];
-        if (fake_v3_count > (pw << 12)) {
-            return 0xff;
-        } else {
-            return 0x00;
-        }
-    } else if (v3_ctrl & 0x80) {    // Noise wave
-        return sid_random();
-    } else {
-        // TODO: combined waveforms
-        return 0;
+
+        case 0x2:   // Sawtooth
+            return count >> 16;
+
+        case 0x4:   // Rectangle
+            return (count > (pw << 12)) ? 0xff : 0x00;
+
+        case 0x8:   // Noise
+            return sid_random();
+
+        // Combined waveforms use the same lookup tables as the audio renderer. The pulse
+        // comparator gates the ones that include the pulse wave (and the test bit forces it on).
+        case 0x3:   // Triangle + Sawtooth
+            return DigitalRenderer::TriSawTable[count >> 16] >> 8;
+
+        case 0x5:   // Triangle + Pulse
+            return ((v3_ctrl & 0x08) || count >= (pw << 12)) ? (DigitalRenderer::TriRectTable[count >> 16] >> 8) : 0;
+
+        case 0x6:   // Sawtooth + Pulse
+            return ((v3_ctrl & 0x08) || count >= (pw << 12)) ? (DigitalRenderer::SawRectTable[count >> 16] >> 8) : 0;
+
+        case 0x7:   // Triangle + Sawtooth + Pulse
+            return ((v3_ctrl & 0x08) || count >= (pw << 12)) ? (DigitalRenderer::TriSawRectTable[count >> 16] >> 8) : 0;
+
+        default:    // No waveform, or noise combined with another waveform (the real chip outputs 0 for those)
+            return 0;
     }
- }
+}
 
 
 /*

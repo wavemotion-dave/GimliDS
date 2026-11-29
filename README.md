@@ -193,6 +193,11 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 ```
 ## Change Log
+Version 1.8a release 29-Nov-2026 by wavemotion-dave
+  * SID can now handle multiple writes per scanline. The timing isn't perfectly accurate but at least no SID writes get lost. This improves sound quality slightly.
+  * SID filter mode changes no longer produce a click/pop.
+  * Minor optimizations to squeeze out as much as possible from the emulation to pay for the above SID improvements.
+
 Version 1.8 release 28-Nov-2026 by wavemotion-dave
   * SID now has timestamped write queue. This prevents dropped or jittered notes and the half-updated pitch/filter races that likely caused stray beeps and harsh noise.
   * SID now uses band-limited oscillators: PolyBLEP on saw and pulse edges cut aliasing energy by roughly 15–19 dB. Hard-sync resets now land at the exact sub-sample position, which added about 9 dB more once PolyBLEP was on.

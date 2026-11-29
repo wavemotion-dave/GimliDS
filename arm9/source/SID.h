@@ -117,6 +117,7 @@ private:
     uint32_t fake_v3_count;     // Fake voice 3 phase accumulator for oscillator read-back
     int32_t fake_v3_eg_level;   // Fake voice 3 EG level (8.16 fixed) for EG read-back
     int16   fake_v3_eg_state;   // Fake voice 3 EG state
+    uint32_t fake_v2_count;     // Fake voice 2 phase accumulator (ring-mod source for the voice 3 oscillator read-back)
 
     uint8_t read_osc3() const;
     uint8_t read_env3() const;
@@ -206,6 +207,17 @@ inline void MOS6581::EmulateLine(int cycles)
     {
         uint32_t add = (regs[0x0f] << 8) | regs[0x0e];
         fake_v3_count = (fake_v3_count + add * 63) & 0xffffff;
+    }
+
+    // Simulate voice 2 phase accumulator (only used as the ring-mod source for voice 3 read-back)
+    if (regs[0x0b] & 0x08)  // Voice 2 control register - test bit
+    {
+        fake_v2_count = 0;
+    }
+    else
+    {
+        uint32_t add2 = (regs[0x08] << 8) | regs[0x07];
+        fake_v2_count = (fake_v2_count + add2 * 63) & 0xffffff;
     }
 
     // Simulate voice 3 envelope generator

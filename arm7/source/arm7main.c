@@ -74,7 +74,7 @@ int main(int argc, char ** argv) {
 
 	SetYtrigger(80);
 
-	installSoundFIFO();
+	//installSoundFIFO();
 
 	installSystemFIFO();
 
@@ -89,7 +89,7 @@ int main(int argc, char ** argv) {
 	irqSet(IRQ_VCOUNT, VcountHandler);
 	irqSet(IRQ_VBLANK, VblankHandler);
 
-	irqEnable(IRQ_VBLANK | IRQ_VCOUNT | IRQ_NETWORK);
+	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
 
 	setPowerButtonCB(powerButtonCB);
 

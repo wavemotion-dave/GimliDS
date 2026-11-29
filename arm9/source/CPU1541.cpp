@@ -141,7 +141,7 @@ void MOS6502_1541::AsyncReset(void)
  *  Read a byte from I/O space
  */
 
-inline uint8 MOS6502_1541::read_byte_io(uint16 adr)
+__attribute__((noinline)) uint8 MOS6502_1541::read_byte_io(uint16 adr)
 {
     if ((adr & 0xfc00) == 0x1800)   // VIA 1
         switch (adr & 0xf) {
@@ -249,7 +249,7 @@ inline uint8 MOS6502_1541::read_byte_fast(uint16 adr)
 }
 
 // The more general read has to handle RAM, ROM and IO space
-uint8 MOS6502_1541::read_byte(uint16 adr)
+ITCM_CODE uint8 MOS6502_1541::read_byte(uint16 adr)
 {
     if (adr & 0xC000)
         return rom[adr];
@@ -466,7 +466,7 @@ inline void MOS6502_1541::jump(uint16 adr)
  *  Adc instruction
  */
 
-void MOS6502_1541::do_adc(uint8 byte)
+ITCM_CODE void MOS6502_1541::do_adc(uint8 byte)
 {
     if (!d_flag) {
         uint16 tmp;
@@ -502,7 +502,7 @@ void MOS6502_1541::do_adc(uint8 byte)
  * Sbc instruction
  */
 
-void MOS6502_1541::do_sbc(uint8 byte)
+ITCM_CODE void MOS6502_1541::do_sbc(uint8 byte)
 {
     uint16 tmp = a - byte - (c_flag ? 0 : 1);
 
@@ -533,7 +533,7 @@ void MOS6502_1541::do_sbc(uint8 byte)
     }
 }
 
-void MOS6502_1541::do_arr(uint8 byte)
+ITCM_CODE void MOS6502_1541::do_arr(uint8 byte)
 {
     uint16 tmp2 = byte & a;
     a = (c_flag ? (tmp2 >> 1) | 0x80 : tmp2 >> 1);
